@@ -7,7 +7,11 @@ from telethon.utils import get_peer_id
 from telethon.tl.functions.account import UpdateProfileRequest
 from telethon.tl.functions.channels import GetParticipantsRequest, GetParticipantRequest
 from telethon.tl.functions.messages import GetFullChatRequest, UploadMediaRequest
-from telethon.tl.functions.stickers import CreateStickerSetRequest, AddStickerToSetRequest
+from telethon.tl.functions.stickers import (
+    CreateStickerSetRequest,
+    AddStickerToSetRequest,
+    RemoveStickerFromSetRequest,
+)
 from telethon.tl.types import (
     ChannelParticipantsAdmins, ChannelParticipantCreator, ChatParticipantCreator,
     InputStickerSetShortName, InputStickerSetItem, InputMediaUploadedDocument, DocumentAttributeFilename,
@@ -15,7 +19,7 @@ from telethon.tl.types import (
 )
 
 AI_AVAILABLE = True
-BOT_VERSION = '47-TargetClicker'
+BOT_VERSION = '48-KangAI-Fixed'
 API_ID = int(os.getenv('API_ID', '0'))
 API_HASH = os.getenv('API_HASH', '')
 GEN = os.getenv('GEN', '0') == '1'
@@ -29,6 +33,13 @@ SESSION_STRING = os.getenv('SESSION_STRING', '')
 PHONE_HASH = os.getenv('PHONE_HASH', '')
 NTFY_TOPIC = os.getenv('NTFY_TOPIC', '')
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
+
+# تنظیمات هوش مصنوعی جایگزین (اختیاری در متغیرهای محیطی)
+GROQ_API_KEY = os.getenv('GROQ_API_KEY', '').strip()
+CEREBRAS_API_KEY = os.getenv('CEREBRAS_API_KEY', '').strip()
+EXTRA_AI_BASE_URL = os.getenv('EXTRA_AI_BASE_URL', '').strip().rstrip('/')
+EXTRA_AI_API_KEY = os.getenv('EXTRA_AI_API_KEY', '').strip()
+EXTRA_AI_MODEL = os.getenv('EXTRA_AI_MODEL', '').strip()
 
 PRICE_CHANNEL = os.getenv('PRICE_CHANNEL', '@nerkhonlinechannel')
 PRICE_BOT = os.getenv('PRICE_BOT', '@arnaeco_bot')
@@ -67,6 +78,8 @@ PRICE_INTERVAL = int(os.getenv('PRICE_INTERVAL', '600'))
 last_bio = ''
 NAMES = []
 NAMES_PATH = '/data/names.json'
+KANG_PACKS_PATH = '/data/kang_packs.json'
+KANG_STATE = {'active': None, 'packs': []}
 LAST_MSG_BY_USER = {}
 PENDING_READ_ANIMATIONS = {}
 
@@ -126,6 +139,40 @@ def save_names():
     try:
         with open(NAMES_PATH, 'w', encoding='utf-8') as f: json.dump(NAMES, f, ensure_ascii=False)
     except Exception: pass
+
+def load_kang_packs():
+    global KANG_STATE
+    try:
+        with open(KANG_PACKS_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get('packs'), list):
+            KANG_STATE = {'active': data.get('active'), 'packs': data['packs']}
+            return
+    except Exception:
+        pass
+    KANG_STATE = {'active': None, 'packs': []}
+
+def save_kang_packs():
+    try:
+        with open(KANG_PACKS_PATH, 'w', encoding='utf-8') as f:
+            json.dump(KANG_STATE, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+def _sanitize_short_name(base: str) -> str:
+    s = re.sub(r'[^a-zA-Z0-9_]', '_', base or 'pack')
+    s = re.sub(r'_+', '_', s).strip('_')
+    if not s or not s[0].isalpha():
+        s = 'p_' + s
+    return s[:58]
+
+def build_new_kang_pack_names(custom_title: str = ''):
+    idx = len(KANG_STATE['packs']) + 1
+    suffix = f"_{ME_USER}" if ME_USER else ""
+    raw_short = f"k{ME_ID or 0}_{int(time.time())}_{idx}{suffix}"
+    short_name = _sanitize_short_name(raw_short)
+    title = (custom_title or '').strip() or f"Pack #{idx} ({ME_USER or ME_ID or 'Me'})"
+    return short_name, title[:64]
 
 def visual_len(name):
     name = name or ''
@@ -210,7 +257,7 @@ def _clean_btn_text(txt: str) -> str:
     txt = re.sub(r'[^\w\s]', ' ', txt)
     return ' '.join(txt.split()).strip().lower()
 
-def _web_search(query, max_results=3):
+def _web_search(query, max_results=4):
     try:
         url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'})
@@ -224,72 +271,163 @@ def _web_search(query, max_results=3):
         pass
     return ""
 
-def _gemini_sync(question, timeout=30):
-    cleaned_key = (GEMINI_API_KEY or '').strip().replace('\n', '').replace('\r', '')
-    if not cleaned_key:
-        return '❌ کلید API در تنظیمات ریل‌وی تنظیم نشده است.'
+def _post_openai_compat(url, api_key, model, system_prompt, question, timeout=16, extra_headers=None):
+    headers = {
+        'Authorization': f'Bearer {api_key}',
+        'Content-Type': 'application/json',
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": question}
+        ],
+        "temperature": 0.35,
+        "max_tokens": 1400
+    }
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        res_json = json.loads(response.read().decode('utf-8'))
+        choices = res_json.get('choices', [])
+        if choices:
+            msg = (choices[0].get('message', {}) or {}).get('content', '')
+            if msg and msg.strip():
+                cleaned = re.sub(r'<think>[\s\S]*?</think>', '', msg).strip()
+                cleaned = re.sub(r'(?i)(Let me write properly|Stop\.|Clean Persian|Final answer|I need to).*', '', cleaned, flags=re.DOTALL)
+                return (cleaned if cleaned.strip() else msg).strip()
+    return ""
+
+def _post_gemini_native(api_key, model, system_prompt, question, timeout=16):
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    payload = {
+        "system_instruction": {"parts": [{"text": system_prompt}]},
+        "contents": [{"parts": [{"text": question}]}],
+        "generationConfig": {"temperature": 0.35, "maxOutputTokens": 1400}
+    }
+    data = json.dumps(payload).encode('utf-8')
+    req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        res_json = json.loads(response.read().decode('utf-8'))
+        candidates = res_json.get('candidates') or []
+        if candidates:
+            parts = ((candidates[0].get('content') or {}).get('parts')) or []
+            out = " ".join(p.get('text', '') for p in parts if isinstance(p, dict) and p.get('text')).strip()
+            if out:
+                return out
+    return ""
+
+def _build_ai_providers(system_prompt, question):
+    """ساخت زنجیره چندگانه و قدرتمند از ارائه‌دهندگان و مدل‌های هوش مصنوعی."""
+    providers = []
+    gemini_key = (GEMINI_API_KEY or '').strip().replace('\n', '').replace('\r', '')
+
+    if GROQ_API_KEY:
+        for m in ("llama-3.3-70b-versatile", "qwen/qwen3-32b", "llama-3.1-8b-instant"):
+            providers.append((
+                f"Groq/{m}",
+                lambda m=m: _post_openai_compat(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    GROQ_API_KEY, m, system_prompt, question, timeout=14
+                )
+            ))
+
+    if CEREBRAS_API_KEY:
+        for m in ("gpt-oss-120b", "llama-3.3-70b"):
+            providers.append((
+                f"Cerebras/{m}",
+                lambda m=m: _post_openai_compat(
+                    "https://api.cerebras.ai/v1/chat/completions",
+                    CEREBRAS_API_KEY, m, system_prompt, question, timeout=12
+                )
+            ))
+
+    if EXTRA_AI_BASE_URL and EXTRA_AI_API_KEY and EXTRA_AI_MODEL:
+        providers.append((
+            f"Custom/{EXTRA_AI_MODEL}",
+            lambda: _post_openai_compat(
+                f"{EXTRA_AI_BASE_URL}/chat/completions",
+                EXTRA_AI_API_KEY, EXTRA_AI_MODEL, system_prompt, question, timeout=15
+            )
+        ))
+
+    if gemini_key:
+        if gemini_key.startswith("AIza"):
+            for gm in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-flash-latest"):
+                providers.append((
+                    f"Gemini/{gm}",
+                    lambda gm=gm: _post_gemini_native(
+                        gemini_key, gm, system_prompt, question, timeout=15
+                    )
+                ))
+
+        or_models = [
+            "deepseek/deepseek-r1:free",
+            "deepseek/deepseek-chat-v3-0324:free",
+            "qwen/qwen3-235b-a22b:free",
+            "google/gemini-2.0-flash-exp:free",
+            "meta-llama/llama-3.3-70b-instruct:free",
+            "openrouter/free"
+        ]
+        for om in or_models:
+            providers.append((
+                f"OpenRouter/{om}",
+                lambda om=om: _post_openai_compat(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    gemini_key, om, system_prompt, question, timeout=16,
+                    extra_headers={'HTTP-Referer': 'https://railway.app', 'X-Title': 'Telegram SelfBot'}
+                )
+            ))
+
+    return providers
+
+def _multi_ai_sync(question, timeout=45):
+    providers = _build_ai_providers(
+        system_prompt=(
+            "شما یک دستیار هوش مصنوعی بسیار دقیق، تحلیلی، جامع و مسلط به زبان فارسی هستید. "
+            "پاسخ را دقیق، شفاف و فقط به زبان فارسی سلیس و استاندارد بنویسید. "
+            "از مقدمه اضافی، تفکرات داخلی یا عذرخواهی بی‌مورد خودداری کنید و مستقیم و کامل به سؤال پاسخ دهید."
+        ),
+        question=question
+    )
+    if not providers:
+        return '❌ هیچ کلید هوش مصنوعی در متغیرهای محیطی تنظیم نشده است.'
 
     web_context = _web_search(question)
-    
-    system_prompt = (
-        "شما یک دستیار هوش مصنوعی بسیار دقیق، روان و مسلط به زبان فارسی هستید. "
-        "پاسخ را فقط و فقط به زبان فارسی سلیس و استاندارد بنویسید. "
-        "از آوردن کلمات انگلیسی، تفکرات داخلی یا عذرخواهی خودداری کنید و مستقیم به موضوع بپردازید."
-    )
     if web_context:
-        system_prompt += f"\n\nاطلاعات استخراج شده از اینترنت:\n{web_context}"
+        question_with_ctx = f"{question}\n\n[اطلاعات تکمیلی وب]:\n{web_context}"
+        providers = _build_ai_providers(
+            system_prompt=(
+                "شما یک دستیار هوش مصنوعی بسیار دقیق، تحلیلی، جامع و مسلط به زبان فارسی هستید. "
+                "از اطلاعات تکمیلی وب در صورت مرتبط بودن استفاده کنید و پاسخ را فقط به زبان فارسی روان و دقیق بنویسید."
+            ),
+            question=question_with_ctx
+        )
 
-    free_target_models = [
-        "google/gemini-2.0-flash-lite-preview:free",
-        "deepseek/deepseek-chat:free",
-        "mistralai/mistral-7b-instruct:free",
-        "meta-llama/llama-3.2-3b-instruct:free",
-        "openrouter/free"
-    ]
-
-    url = "https://openrouter.ai/api/v1/chat/completions"
-    headers = {
-        'Authorization': f'Bearer {cleaned_key}',
-        'Content-Type': 'application/json',
-        'HTTP-Referer': 'https://railway.app',
-        'X-Title': 'Telegram SelfBot'
-    }
-
+    start_ts = time.time()
     last_error = ""
-    for model_name in free_target_models:
-        payload = {
-            "model": model_name,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question}
-            ],
-            "temperature": 0.4,
-            "max_tokens": 1000
-        }
+    for label, call_fn in providers:
+        if time.time() - start_ts > timeout:
+            break
         try:
-            data = json.dumps(payload).encode('utf-8')
-            req = urllib.request.Request(url, data=data, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as response:
-                res_json = json.loads(response.read().decode('utf-8'))
-                choices = res_json.get('choices', [])
-                if choices:
-                    msg = choices[0].get('message', {}).get('content', '')
-                    if msg and msg.strip():
-                        cleaned = re.sub(r'(?i)(Let me write properly|Stop\.|Clean Persian|Final answer|I need to).*', '', msg, flags=re.DOTALL)
-                        return (cleaned if cleaned.strip() else msg).strip()
+            ans = call_fn()
+            if ans and len(ans.strip()) >= 2:
+                return f"{ans.strip()}\n\n— *مدل: {label}*"
         except urllib.error.HTTPError as e:
             err_body = e.read().decode('utf-8', errors='ignore')
-            last_error = f"{e.code}: {err_body[:80]}"
+            last_error = f"{label} ({e.code}): {err_body[:70]}"
             continue
         except Exception as e:
-            last_error = str(e)[:80]
+            last_error = f"{label}: {str(e)[:70]}"
             continue
 
-    return f'❌ خطا در ارتباط: {last_error}'
+    return f'❌ همه مدل‌های هوش مصنوعی در دسترس نبودند ({last_error or "تایم‌اوت"}). لطفاً مجدد تلاش کنید.'
 
-async def ask_ai(question, timeout=40):
+async def ask_ai(question, timeout=50):
     try:
-        resp = await asyncio.get_running_loop().run_in_executor(None, _gemini_sync, question, timeout)
+        resp = await asyncio.get_running_loop().run_in_executor(None, _multi_ai_sync, question, timeout)
         resp = (resp or '').strip()
         if len(resp) > 3900: resp = resp[:3900] + '\n...(بریده شد)'
         return resp
@@ -406,7 +544,6 @@ async def build_bio():
     else:
         bio = channel_tag
 
-    # رعایت سقف ۷۰ کاراکتر بدون قیچی شدن آیدی
     if len(bio) > 70:
         short_parts = []
         if btc_usd: short_parts.append(f'🪙 ${int(round(btc_usd)):,}')
@@ -521,7 +658,6 @@ async def update_profile_name(new_name):
             await client(UpdateProfileRequest(last_name=new_name))
             return True
         except errors.FloodWaitError as e:
-            # تلگرام اعلام کرده چند ثانیه صبر کنیم
             wait_time = e.seconds + 2
             print(f"[Clock] تلگرام لیمیت موقت داد، خواب برای {wait_time} ثانیه", flush=True)
             await asyncio.sleep(wait_time)
@@ -542,17 +678,14 @@ async def clock_loop():
                 now = datetime.now(tz)
                 current_minute = now.minute
 
-                # فقط زمانی که دقیقه تغییر کرده باشد تلاش برای تغییر نام انجام شود
                 if current_minute != last_minute:
                     hour = now.hour
                     font = get_font_for_hour(hour)
                     t = small_time_with_font(font)
                     
-                    # استخراج نام از دیتابیس یا نام پیش‌فرض
                     name_part = safe_name_part(NAMES[hour % len(NAMES)]) if NAMES else safe_name_part(BASE_LAST)
                     new_name = f"{name_part} {t}".strip()
 
-                    # اگر نام دقیقاً همان نام فعلی است درخواست به تلگرام نفرستد
                     if new_name != last_applied_name:
                         ok = await update_profile_name(new_name)
                         if ok:
@@ -566,7 +699,6 @@ async def clock_loop():
         except Exception as e:
             print(f"[Clock Loop Error] {e}", flush=True)
             
-        # چک کردن وضعیت هر ۵ ثانیه
         await asyncio.sleep(5)
 
 
@@ -772,7 +904,6 @@ async def get_group_owner(cid):
     except Exception:
         pass
 
-    # فال‌بک از دیتابیس کش شده مالکان
     own = OWNERS.get(str(cid))
     if own:
         return {
@@ -788,7 +919,6 @@ async def log_ban(chat_id, admin_id, chat_title=None):
         return
     key = str(chat_id)
     now = time.time()
-    # جلوگیری از ارسال لاگ تکراری در بازه ۱۲۰ ثانیه
     if now - BAN_DEDUPE.get(key, 0) < 120:
         return
     BAN_DEDUPE[key] = now
@@ -811,7 +941,6 @@ async def log_ban(chat_id, admin_id, chat_title=None):
 
     lines = [f'🚨 **گزارش اخراج/مسدود شدن از چت**\n📌 **نام گروه:** `{chat_title}`']
 
-    # بررسی و استخراج شیوه ارتباط با بن‌کننده
     if admin:
         fn = getattr(admin, 'first_name', '') or ''
         ln = getattr(admin, 'last_name', '') or ''
@@ -832,7 +961,6 @@ async def log_ban(chat_id, admin_id, chat_title=None):
 
     lines.append('—' * 20)
 
-    # اطلاعات مالک گروه جهت اعتراض یا ارتباط
     if owner_info:
         lines.append(f'👑 **مالک گروه:** [{owner_info["name"]}]({owner_info["link"]})')
         lines.append(f'🆔 **شناسه مالک:** `{owner_info["id"]}`')
@@ -848,7 +976,6 @@ async def log_ban(chat_id, admin_id, chat_title=None):
     except Exception as e:
         print(f"[BanLog Send Error] {e}", flush=True)
 
-# ۱. تشخیص بن در سوپرگروه‌ها و کانال‌ها
 @client.on(events.Raw(types.UpdateChannelParticipant))
 async def raw_ban_detector(event):
     if not BAN_LOG or not MASTER_ON or ME_ID is None:
@@ -866,7 +993,6 @@ async def raw_ban_detector(event):
     except Exception as e:
         print(f"[Supergroup Ban Error] {e}", flush=True)
 
-# ۲. تشخیص بن در گروه‌های معمولی
 @client.on(events.ChatAction())
 async def ban_detector(event):
     if not BAN_LOG or not MASTER_ON or ME_ID is None:
@@ -924,16 +1050,14 @@ async def stealth_mention_handler(event):
                 target_user = await event.client.get_entity(reply_obj.sender_id)
             except Exception:
                 pass
-        elif text.startswith('/') and not any(text.startswith(cmd) for cmd in ['/ask', '/ping', '/type', '/moon', '/hearts', '/heart', '/timer', '/userinfo', '/kang', '/click', '/auto', '/name', '/price', '/clock', '/status']) and event.is_reply:
-            clean_msg = text.lstrip('/').strip()
-            reply_obj = await event.get_reply_message()
-            if reply_obj and reply_obj.sender_id:
-                try:
-                    target_user = await event.client.get_entity(reply_obj.sender_id)
-                except Exception:
-                    pass
-
-
+    elif text.startswith('/') and not any(text.startswith(cmd) for cmd in RESERVED_COMMANDS) and event.is_reply:
+        clean_msg = text.lstrip('/').strip()
+        reply_obj = await event.get_reply_message()
+        if reply_obj and reply_obj.sender_id:
+            try:
+                target_user = await event.client.get_entity(reply_obj.sender_id)
+            except Exception:
+                pass
     elif text.startswith('+ ') or text.startswith('++'):
         clean_msg = text.lstrip('+').strip()
         cid = event.chat_id
@@ -984,7 +1108,7 @@ async def ask_cmd(event):
         return
     
     AI_LOCK[cid] = True
-    try: await event.edit('🤖 *در حال جستجو و پردازش پاسخ...*', parse_mode='md')
+    try: await event.edit('🤖 *در حال جستجو و مشورت با چند مدل هوش مصنوعی...*', parse_mode='md')
     except Exception: pass
 
     try:
@@ -1015,30 +1139,12 @@ async def type_cmd(event):
         await event.edit('❌ متنی برای تایپ مشخص نکردید.')
         return
 
-    # پیام اولیه را می‌گذارد و در انتظار سین شدن می‌ماند
     msg = await event.edit('▒')
     PENDING_READ_ANIMATIONS[msg.id] = {
         'chat_id': event.chat_id,
         'type': 'typewriter',
         'text': text
     }
-
-@client.on(events.MessageRead(inbox=False))
-async def on_message_read(event):
-    read_max_id = event.max_id
-    chat_id = event.chat_id
-
-    to_run = []
-    for msg_id, data in list(PENDING_READ_ANIMATIONS.items()):
-        if data['chat_id'] == chat_id and msg_id <= read_max_id:
-            to_run.append((msg_id, data))
-            del PENDING_READ_ANIMATIONS[msg_id]
-
-    for msg_id, data in to_run:
-        if data.get('type') == 'typewriter':
-            asyncio.create_task(run_typewriter_animation(chat_id, msg_id, data['text']))
-        else:
-            asyncio.create_task(run_fun_animation(chat_id, msg_id, data['frames']))
 
 async def run_typewriter_animation(chat_id, message_id, text):
     current = ''
@@ -1053,7 +1159,6 @@ async def run_typewriter_animation(chat_id, message_id, text):
             await client.edit_message(chat_id, message_id, text)
         except Exception:
             pass
-
 
 @client.on(events.NewMessage(pattern=r'^[./]hack$', outgoing=True))
 async def hack_cmd(event):
@@ -1077,7 +1182,7 @@ async def hack_cmd(event):
             await asyncio.sleep(0.9)
         except Exception: pass
 
-# --- انیمیشن‌های فان با قابلیت سین‌چک ---
+# --- انیمیشن‌های فان با قابلیت سین‌چک یکپارچه ---
 @client.on(events.NewMessage(outgoing=True))
 async def fun_animations_handler(event):
     if not event.text:
@@ -1090,6 +1195,7 @@ async def fun_animations_handler(event):
             msg = await event.edit(frames[0])
             PENDING_READ_ANIMATIONS[msg.id] = {
                 'chat_id': event.chat_id,
+                'type': 'frames',
                 'frames': frames
             }
         except Exception:
@@ -1101,6 +1207,7 @@ async def fun_animations_handler(event):
             msg = await event.edit(frames[0])
             PENDING_READ_ANIMATIONS[msg.id] = {
                 'chat_id': event.chat_id,
+                'type': 'frames',
                 'frames': frames
             }
         except Exception:
@@ -1111,14 +1218,17 @@ async def on_message_read(event):
     read_max_id = event.max_id
     chat_id = event.chat_id
 
-    to_animate = []
+    to_run = []
     for msg_id, data in list(PENDING_READ_ANIMATIONS.items()):
         if data['chat_id'] == chat_id and msg_id <= read_max_id:
-            to_animate.append((msg_id, data['frames']))
+            to_run.append((msg_id, data))
             del PENDING_READ_ANIMATIONS[msg_id]
 
-    for msg_id, frames in to_animate:
-        asyncio.create_task(run_fun_animation(chat_id, msg_id, frames))
+    for msg_id, data in to_run:
+        if data.get('type') == 'typewriter':
+            asyncio.create_task(run_typewriter_animation(chat_id, msg_id, data['text']))
+        else:
+            asyncio.create_task(run_fun_animation(chat_id, msg_id, data['frames']))
 
 async def run_fun_animation(chat_id, message_id, frames):
     try:
@@ -1176,31 +1286,84 @@ async def userinfo_cmd(event):
 ▫️ **لینک دائمی:** [پروفایل](tg://user?id={uid})"""
     await event.edit(info, parse_mode='md')
 
+# --- سیستم پیشرفته Kang (پک جدید هر بار + اضافه و حذف استیکر/پک) ---
+@client.on(events.NewMessage(pattern=r'^[./]kang\s+list$', outgoing=True))
+async def kang_list_cmd(event):
+    packs = KANG_STATE.get('packs') or []
+    if not packs:
+        await event.edit('📭 هنوز هیچ پک استیکری با `/kang` ساخته نشده است.')
+        return
+    active_short = KANG_STATE.get('active')
+    lines = ['🎨 **پک‌های استیکر ساخته شده:**']
+    for i, p in enumerate(packs, 1):
+        mark = " ✅ (فعال)" if p.get('short_name') == active_short else ""
+        lines.append(f"• `{i}`: **{p.get('title')}**{mark}\n  `https://t.me/addstickers/{p.get('short_name')}`")
+    await event.edit('\n'.join(lines), parse_mode='md', link_preview=False)
+
+@client.on(events.NewMessage(pattern=r'^[./]kang\s+use\s+(\d+)$', outgoing=True))
+async def kang_use_cmd(event):
+    idx = int(event.pattern_match.group(1)) - 1
+    packs = KANG_STATE.get('packs') or []
+    if 0 <= idx < len(packs):
+        chosen = packs[idx]
+        KANG_STATE['active'] = chosen.get('short_name')
+        save_kang_packs()
+        await event.edit(f"✅ پک فعال به **{chosen.get('title')}** تغییر کرد.\n🔗 https://t.me/addstickers/{chosen.get('short_name')}", parse_mode='md')
+    else:
+        await event.edit('❌ شماره پک نامعتبر است.')
+
+@client.on(events.NewMessage(pattern=r'^[./]kang\s+del$', outgoing=True))
+async def kang_del_cmd(event):
+    rmsg = await event.get_reply_message()
+    if not rmsg or not rmsg.sticker:
+        await event.edit('❌ برای حذف استیکر، روی استیکرِ یک پکِ خودتان ریپلای کنید و `/kang del` بزنید.')
+        return
+    doc = rmsg.document
+    if not doc:
+        await event.edit('❌ اطلاعات استیکر یافت نشد.')
+        return
+    try:
+        doc_ref = types.InputDocument(
+            id=doc.id,
+            access_hash=doc.access_hash,
+            file_reference=doc.file_reference
+        )
+        await client(RemoveStickerFromSetRequest(sticker=doc_ref))
+        await event.edit('🗑️ استیکر با موفقیت از پک حذف شد.')
+    except errors.StickersetInvalidError:
+        await event.edit('❌ امکان حذف استیکر از این پک وجود ندارد (پک متعلق به شما نیست یا نامعتبر است).')
+    except Exception as e:
+        await event.edit(f'❌ خطا در حذف استیکر: {str(e)[:150]}')
+
 @client.on(events.NewMessage(pattern=r'^[./]kang(?:\s+([\s\S]+))?$', outgoing=True))
 async def kang_cmd(event):
-    emoji = (event.pattern_match.group(1) or '🤔').strip()
+    raw_arg = (event.pattern_match.group(1) or '').strip()
+    if raw_arg.lower().startswith(('list', 'use ', 'del')):
+        return
+
+    emoji = raw_arg or '🤔'
     rmsg = await event.get_reply_message()
     if not rmsg or not rmsg.media:
-        await event.edit('❌ لطفاً روی یک عکس، میم یا استیکر ریپلای کنید.'); return
-    await event.edit('🎨 در حال تغییر ابعاد و ساخت استیکر استاندارد...')
-    try:
-        photo_bytes = await rmsg.download_media(file=bytes)
-        if not photo_bytes:
-            await event.edit('❌ دریافت فایل انجام نشد.'); return
+        await event.edit('❌ لطفاً روی یک عکس یا استیکر ریپلای کنید.\nدستورات: `/kang [ایموجی]` | `/kang del` | `/kang list` | `/kang use <شماره>`')
+        return
 
-        image = Image.open(io.BytesIO(photo_bytes)).convert("RGBA")
+    await event.edit('🎨 در حال ساخت پک/گروه جدید و تبدیل به استیکر...')
+    try:
+        media_bytes = await rmsg.download_media(file=bytes)
+        if not media_bytes:
+            await event.edit('❌ دریافت فایل انجام نشد.')
+            return
+
+        image = Image.open(io.BytesIO(media_bytes)).convert("RGBA")
         max_size = 512
         w, h = image.size
         scale = max_size / max(w, h)
-        new_w, new_h = int(w * scale), int(h * scale)
+        new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
         image = image.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
         output_io = io.BytesIO()
         image.save(output_io, format="PNG")
         resized_bytes = output_io.getvalue()
-
-        pack_name = f"kang_{ME_ID}_v1_by_{ME_USER}" if ME_USER else f"kang_{ME_ID}_v1"
-        pack_title = f"@{ME_USER or 'My'} Kang Pack"
 
         file = await client.upload_file(resized_bytes)
         doc = InputMediaUploadedDocument(
@@ -1215,22 +1378,31 @@ async def kang_cmd(event):
             file_reference=res.document.file_reference
         )
 
-        try:
-            await client(AddStickerToSetRequest(
-                stickerset=InputStickerSetShortName(short_name=pack_name),
-                sticker=InputStickerSetItem(document=doc_item, emoji=emoji)
-            ))
-            await event.edit(f'✅ به پک اضافه شد!\n🔗 https://t.me/addstickers/{pack_name}')
-        except errors.StickersetInvalidError:
-            await client(CreateStickerSetRequest(
-                user_id=types.InputUserSelf(),
-                title=pack_title,
-                short_name=pack_name,
-                stickers=[InputStickerSetItem(document=doc_item, emoji=emoji)]
-            ))
-            await event.edit(f'🎉 پک استیکر ساخته و استیکر اضافه شد!\n🔗 https://t.me/addstickers/{pack_name}')
+        # هر بار یک پک/گروه جدید برای استیکر ساخته می‌شود
+        short_name, pack_title = build_new_kang_pack_names()
+        await client(CreateStickerSetRequest(
+            user_id=types.InputUserSelf(),
+            title=pack_title,
+            short_name=short_name,
+            stickers=[InputStickerSetItem(document=doc_item, emoji=emoji)]
+        ))
+
+        KANG_STATE['packs'].append({
+            'short_name': short_name,
+            'title': pack_title,
+            'created_at': int(time.time())
+        })
+        KANG_STATE['active'] = short_name
+        save_kang_packs()
+
+        await event.edit(
+            f"🎉 **پک جدید ساخته و استیکر اضافه شد!**\n"
+            f"📦 نام پک: **{pack_title}**\n"
+            f"🔗 https://t.me/addstickers/{short_name}",
+            parse_mode='md'
+        )
     except Exception as e:
-        await event.edit(f'❌ خطا در ساخت استیکر: {str(e)[:150]}')
+        await event.edit(f'❌ خطا در ساخت پک جدید: {str(e)[:150]}')
 
 @client.on(events.NewMessage(pattern=r'^[./]price\s+(on|off)$', chats='me'))
 async def price_cmd(event):
@@ -1300,11 +1472,12 @@ async def status_cmd(event):
     auto_count = len(AUTOS)
     click_count = len(CLICKS)
     watch_count = len(WATCH)
+    packs_count = len(KANG_STATE.get('packs') or [])
     
     text = (
         f"📊 v{BOT_VERSION}\n"
         f"master={MASTER_ON} ghost={GHOST_MODE} clock={CLOCK_ON} "
-        f"names={names_count} fonts={active_fonts_count} "
+        f"names={names_count} fonts={active_fonts_count} packs={packs_count} "
         f"ttl={TTL_SAVE} banlog={BAN_LOG} pmlog={PMLOG_ON} "
         f"watch={watch_count} auto={AUTO_ON}({auto_count}) "
         f"click={CLICK_ON}({click_count}) price={PRICE_ON} ai={AI_AVAILABLE}\n"
@@ -1315,9 +1488,7 @@ async def status_cmd(event):
 # --- دستورات کامل مدیریت نام‌های ساعت ---
 @client.on(events.NewMessage(pattern=r'^[./]name\s+add\s+(.+)$', outgoing=True))
 async def name_add(event):
-    new_name = event.pattern_match.group(1).strip()
-    # اگر اسلش اضافی اول یا آخر گذاشته شده بود حذف کند
-    new_name = new_name.strip('/')
+    new_name = event.pattern_match.group(1).strip().strip('/')
     if new_name:
         NAMES.append(new_name)
         save_names()
@@ -1420,7 +1591,6 @@ async def click_loop():
                                         raw_text = getattr(btn, 'text', '') or ''
                                         cleaned = _clean_btn_text(raw_text)
 
-                                        # کلیک فقط در صورت انطباق کلمه تنظیمی در دکمه
                                         if cleaned and (target_clean in cleaned):
                                             try:
                                                 await btn.click()
@@ -1530,9 +1700,7 @@ async def auto_toggle(event):
 @client.on(events.NewMessage(pattern=r'^[./]auto\s+add\s+(.+)$', outgoing=True))
 async def auto_add(event):
     raw_args = event.pattern_match.group(1).strip()
-    # بررسی حالت: /auto add <chat_id> <interval> <text>
     match_with_chat = re.match(r'^([-\d]+)\s+(\d+)\s+([\s\S]+)$', raw_args)
-    # بررسی حالت: /auto add <interval> <text> (در همان چت)
     match_current_chat = re.match(r'^(\d+)\s+([\s\S]+)$', raw_args)
 
     if match_with_chat:
@@ -1626,12 +1794,15 @@ async def ttl_saver_handler(event):
 @client.on(events.NewMessage(pattern=r'^[./]help$', chats='me'))
 async def help_cmd(event):
     await event.edit('''🤖 **راهنمای سلف‌بات نسخه جدید:**
-🧠 **هوش مصنوعی:** `/ask متن سوال` (مجهز به وب)
+🧠 **هوش مصنوعی چندمدله:** `/ask متن سوال` (مجهز به وب و زنجیره مدل‌ها)
 🔍 **مشخصات کاربر:** `/userinfo` (با ریپلای یا آیدی)
 ⏳ **تایمر معکوس:** `/timer ثانیه`
-🎨 **استیکرساز:** `/kang ایموجی` (با ریپلای روی عکس)
+🎨 **استیکرساز پک‌جدید:**
+   ▫️ `/kang [ایموجی]` (ساخت پک جدید و افزودن استیکر)
+   ▫️ `/kang del` (حذف استیکرِ ریپلای‌شده از پک)
+   ▫️ `/kang list` | `/kang use <شماره>`
 🎭 **دستورات انیمیشن و فان:**
-   ▫️ `/type متن` (تایپ زنده)
+   ▫️ `/type متن` (تایپ زنده پس از سین)
    ▫️ `/hack` (ترمینال هک با ریپلای)
    ▫️ `.hearts` یا `/hearts` (بارش رنگی قلب‌ها پس از سین)
    ▫️ `.moon` یا `/moon` (مراحل ماه پس از سین)
@@ -1643,7 +1814,7 @@ async def help_cmd(event):
    ▫️ `/click on|off`
    ▫️ `/click add <متن دقیق کلمه>`
    ▫️ `/click list` | `/click del <شماره>`
-💰 **قیمت در بیو:** `/price on|off` (همراه با chanel|@remixiyu)
+💰 **قیمت در بیو:** `/price on|off` (همراه با chanel: @remixiyu)
 🕐 **ساعت در نام:** `/clock on|off`
 🎯 **منشن و ریپلای:** `/rp` | `/m` | `/mwho`
 ⚙️ **سیستم:** `/bot` | `/ping` | `/status` | `/ghost` | `/save` | `/del`''', parse_mode='md')
@@ -1683,7 +1854,7 @@ async def main():
     except errors.AuthKeyDuplicatedError:
         print('[FATAL] AuthKeyDuplicatedError!', flush=True); return
     
-    load_autos(); load_clicks(); load_owners(); load_watch(); load_custom_fonts(); load_names()
+    load_autos(); load_clicks(); load_owners(); load_watch(); load_custom_fonts(); load_names(); load_kang_packs()
     me = await client.get_me()
     ME_ID = me.id
     ME_USER = me.username
